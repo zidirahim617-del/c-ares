@@ -1,0 +1,136 @@
+# Fork-only test run for the NS/PTR ares_array change.  Not for upstream.
+name: fork-ci
+on:
+  push:
+    branches: [ci-hostent]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TEST_FILTER: "-4 --gtest_filter=-*Live*:*Container*"
+  CMAKE_FLAGS: "-DCARES_WERROR=ON -DCMAKE_BUILD_TYPE=DEBUG -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -G Ninja"
+  CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=ON"
+  MAKE: make
+
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build autoconf automake libtool g++ libgmock-dev pkg-config clang clang-tools valgrind
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: "gcc: build and test"
+        env: { BUILD_TYPE: CMAKE, TEST_DEBUGGER: none }
+        run: ./ci/build.sh && ./ci/test.sh
+      - name: "clang: build and test, check -Wunsafe-buffer-usage reaches NS/PTR"
+        env: { BUILD_TYPE: CMAKE, TEST_DEBUGGER: none, CC: clang, CXX: clang++ }
+        run: |
+          clang --version
+          ./ci/build.sh
+          for f in legacy/ares_parse_ns_reply.c legacy/ares_parse_ptr_reply.c str/ares_str.c; do
+            line=$(python3 -c "import json,sys; print(next(e['command'] for e in json.load(open('cmakebld/compile_commands.json')) if e['file'].endswith(sys.argv[1])))" "$f")
+            echo "$f: $line" | grep -o -e "-Wunsafe-buffer-usage" -e "-Werror" | sort -u | tr '\n' ' '; echo " <- $f"
+          done
+          ./ci/test.sh
+      - name: "clang UBSAN: build and test"
+        env:
+          BUILD_TYPE: ubsan
+          CC: clang
+          CXX: clang++
+          CFLAGS: "-fsanitize=undefined -fno-sanitize-recover"
+          CXXFLAGS: "-fsanitize=undefined -fno-sanitize-recover"
+          LDFLAGS: "-fsanitize=undefined"
+          TEST_DEBUGGER: none
+        run: ./ci/build.sh && ./ci/test.sh
+      - name: "clang ASAN: build and test"
+        env:
+          BUILD_TYPE: asan
+          CC: clang
+          CXX: clang++
+          CFLAGS: "-fsanitize=address"
+          CXXFLAGS: "-fsanitize=address"
+          LDFLAGS: "-fsanitize=address"
+          TEST_DEBUGGER: none
+        run: ./ci/build.sh && ./ci/test.sh
+      - name: "Static analyzer"
+        env:
+          BUILD_TYPE: analyze
+          CC: clang
+          CXX: clang++
+          SCAN_WRAP: "scan-build -v --status-bugs"
+          CMAKE_TEST_FLAGS: "-DCARES_BUILD_TESTS=OFF"
+        run: ./ci/build.sh
+      - name: "Valgrind: parser tests"
+        env:
+          BUILD_TYPE: valgrind
+          TEST_WRAP: "valgrind --leak-check=full --error-exitcode=1"
+          TEST_FILTER: "--gtest_filter=*Ptr*:*Ns*:*Split*:*Buf*"
+          TEST_DEBUGGER: none
+        run: ./ci/build.sh && ./ci/test.sh
+      - name: "Autotools: build and test"
+        env: { BUILD_TYPE: autotools, TEST_DEBUGGER: none }
+        run: ./ci/build.sh && ./ci/test.sh
+      - name: "Latest clang (apt.llvm.org): -Werror build and test"
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          V=$(sed -n 's/^CURRENT_LLVM_STABLE=\([0-9]*\).*/\1/p' llvm.sh)
+          chmod +x llvm.sh && sudo ./llvm.sh "$V"
+          sudo apt-get install -y "clang-format-$V"
+          echo "LLVM_VER=$V" >> "$GITHUB_ENV"
+          CC="clang-$V" CXX="clang++-$V" BUILD_TYPE=CMAKE ./ci/build.sh
+          BUILD_TYPE=CMAKE TEST_DEBUGGER=none ./ci/test.sh
+      - name: "clang-format on lines changed against main (like upstream)"
+        run: |
+          base=$(git merge-base origin/main HEAD)
+          for f in $(git diff --name-only "$base" HEAD -- '*.c' '*.h'); do
+            if "clang-format-${LLVM_VER}" --dry-run -Werror "$f" >/dev/null 2>&1; then
+              echo "clean: $f"; continue
+            fi
+            out=$(git diff -U0 --no-color "$base" HEAD -- "$f" | "clang-format-diff-${LLVM_VER}" -p1)
+            if [ -n "$out" ]; then echo "$out"; echo "FORMAT ISSUES: $f"; fail=1; else echo "changed lines clean: $f"; fi
+          done
+          exit ${fail:-0}
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - name: Install packages
+        run: |
+          brew uninstall cmake || true
+          brew install cmake googletest autoconf automake libtool make ninja
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: "Apple clang: build and test"
+        env: { BUILD_TYPE: CMAKE, TEST_DEBUGGER: none }
+        run: |
+          clang --version
+          ./ci/build.sh
+          ./ci/test.sh
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: x64
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build GoogleTest
+        shell: cmd
+        run: |
+          git clone --depth=1 -b v1.15.x https://github.com/google/googletest googletest || exit /b 1
+          cd googletest
+          cmake -DCMAKE_INSTALL_PREFIX=%GITHUB_WORKSPACE%\gtest-install -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL -GNinja -Bbuild || exit /b 1
+          cmake --build build --config Debug || exit /b 1
+          cmake --install build --config Debug || exit /b 1
+      - name: "MSVC x64: build and test"
+        shell: cmd
+        run: |
+          cmake -DCMAKE_BUILD_TYPE=Debug -DCARES_STATIC=ON -DCARES_STATIC_PIC=ON -DCARES_BUILD_TESTS=ON -DGTEST_ROOT=%GITHUB_WORKSPACE%\gtest-install -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebugDLL -GNinja -Bbuild || exit /b 1
+          cmake --build build --config Debug || exit /b 1
+          cd build\bin
+          arestest.exe --gtest_filter=-*Live* || exit /b 1
