@@ -57,8 +57,6 @@ SET (CARES_UNSAFE_BUFFERS_SOURCES
 	inet_ntop.c
 	legacy/ares_fds.c
 	legacy/ares_getsock.c
-	legacy/ares_parse_ns_reply.c
-	legacy/ares_parse_ptr_reply.c
 	record/ares_dns_mapping.c
 	record/ares_dns_name.c
 	record/ares_dns_record.c
